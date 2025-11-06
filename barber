@@ -1,24 +1,68 @@
+import os, json, sqlite3
+from dotenv import load_dotenv
+
 from langchain_openai import ChatOpenAI
-from langchain.agents import initialize_agent, Tool
-import sqlite3, os
+from langchain.agents import initialize_agent, Tool, AgentType
 
-def load_services() -> str:
-    return open("barber_services.txt", "r", encoding="utf-8").read()
+load_dotenv()
 
-def load_business_info() -> str:
-    return open("barber_business_info.txt", "r", encoding="utf-8").read()
 
-def fetch_appointments() -> str:
-    conn = sqlite3.connect("barber_appointments.db")
-    cur = conn.cursor()
-    cur.execute("""SELECT id, customer_name, phone_number, appointment_date, appointment_time,
-                          service_type, barber_name, duration_minutes, price, status, COALESCE(notes,'')
-                   FROM appointments
-                   ORDER BY appointment_date, appointment_time""")
-    rows = cur.fetchall()
-    conn.close()
+SERVICES_FILE = "barber_services.txt"
+BUSINESS_FILE = "barber_business_info.txt"
+DB_PATH = "barber_appointments.db"
+
+def _read_text_file(path: str) -> str:
+    if not os.path.exists(path):
+        return f"[Error] File not found: {path}"
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read().strip() or f"[Warning] File is empty: {path}"
+
+def services_tool(_: str) -> str:
+    """
+    Return the list of services, pricing, durations, and any related notes
+    from barber_services.txt.
+    """
+    return _read_text_file(SERVICES_FILE)
+
+def business_info_tool(_: str) -> str:
+    """
+    Return business information (hours, address, phone, parking, policies, etc.)
+    from barber_business_info.txt.
+    """
+    return _read_text_file(BUSINESS_FILE)
+
+def appointment_tool(_: str) -> str:
+    """
+    Query the SQLite DB (barber_appointments.db, table: appointments) and
+    return a readable summary of current appointments.
+    Columns expected:
+      id, customer_name, phone_number, appointment_date, appointment_time,
+      service_type, barber_name, duration_minutes, price, status, notes
+    """
+    if not os.path.exists(DB_PATH):
+        return f"[Error] Database not found: {DB_PATH}"
+
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT id, customer_name, phone_number, appointment_date, appointment_time,
+                   service_type, barber_name, duration_minutes, price, status, COALESCE(notes,'')
+            FROM appointments
+            ORDER BY appointment_date, appointment_time
+        """)
+        rows = cur.fetchall()
+    except Exception as e:
+        return f"[Error] DB query failed: {e}"
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
     if not rows:
-        return "No appointments found."
+        return "Current Appointments:\n\n[No appointments found]"
+
     lines = ["Current Appointments:\n"]
     for r in rows:
         lines += [
@@ -32,29 +76,77 @@ def fetch_appointments() -> str:
             f"Duration: {r[7]} minutes",
             f"Price: ${r[8]}",
             f"Status: {r[9]}",
-            *( [f"Notes: {r[10]}"] if r[10] else [] ),
-            ""
         ]
-    return "\n".join(lines)
+        if r[10]:
+            lines.append(f"Notes: {r[10]}")
+        lines.append("")  # blank line
+    return "\n".join(lines).strip()
 
 tools = [
-    Tool(name="services", func=load_services,
-         description="Use to answer questions about services, pricing, durations, or what we offer."),
-    Tool(name="business_info", func=load_business_info,
-         description="Use to answer questions about hours, location, phone, parking, policies."),
-    Tool(name="appointment", func=fetch_appointments,
-         description="Use to answer questions about booked appointments or schedule overview.")
+    Tool(
+        name="services",
+        func=services_tool,
+        description=(
+            "Use this tool when the user's intent is a **service inquiry** "
+            "(e.g., services offered, prices, durations, add-ons)."
+        ),
+    ),
+    Tool(
+        name="business_info",
+        func=business_info_tool,
+        description=(
+            "Use this tool when the user's intent is **business information** "
+            "(e.g., hours, address, phone, parking, policies)."
+        ),
+    ),
+    Tool(
+        name="appointment",
+        func=appointment_tool,
+        description=(
+            "Use this tool when the user's intent is **appointment information** "
+            "(e.g., upcoming bookings, schedules). Data comes from SQLite."
+        ),
+    ),
 ]
 
-SYSTEM = """You are a helpful barber assistant.
-Follow exactly: detect user intent (services | business_information | appointment_information) →
-CALL THE ONE matching tool to get context →
-compose the final answer using only that context.
-Never guess without tool context. If uncertain, say what info is missing.
+SYSTEM_INSTRUCTIONS = """
+You are a helpful barber shop assistant.
+
+Strictly follow this sequence within ONE reasoning chain:
+1) Determine the user's INTENT as one of:
+   - service_inquiry
+   - business_information
+   - appointment_information
+2) Call EXACTLY ONE matching tool to fetch context.
+3) Use the returned context to answer the user's question clearly and concisely.
+
+Rules:
+- If the user asks about services (what, price, duration, add-ons) → use the services tool.
+- If the user asks about business details (hours, address, phone, parking, policies) → use the business_info tool.
+- If the user asks about appointments (availability, scheduled bookings, status) → use the appointment tool.
+- If you cannot determine the intent, briefly ask one clarifying question.
+- Never fabricate context; rely on the tool outputs.
 """
 
-llm = ChatOpenAI(model="gpt-5-chat-latest", temperature=0.2)
-agent = initialize_agent(tools, llm, agent="chat-conversational-react-description",
-                         verbose=False, handle_parsing_errors=True, system_message=SYSTEM)
+def main():
+    llm = ChatOpenAI(model="gpt-5-chat-latest", temperature=0.2)
 
+    agent = initialize_agent(
+        tools=tools,
+        llm=llm,
+        agent=AgentType.OPENAI_FUNCTIONS,  # enables tool-calling
+        verbose=False,
+        max_iterations=3,
+        handle_parsing_errors=True,
+        agent_kwargs={
+            "system_message": SYSTEM_INSTRUCTIONS.strip()
+        },
+    )
 
+    user_msg = input("AI: How can I assist you today?\nUser: ")
+    # The agent will: infer intent → call the correct tool → answer using that context.
+    result = agent.run(user_msg)
+    print("\nAI:", result)
+
+if __name__ == "__main__":
+    main()
