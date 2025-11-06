@@ -1,0 +1,60 @@
+from langchain_openai import ChatOpenAI
+from langchain.agents import initialize_agent, Tool
+import sqlite3, os
+
+def load_services() -> str:
+    return open("barber_services.txt", "r", encoding="utf-8").read()
+
+def load_business_info() -> str:
+    return open("barber_business_info.txt", "r", encoding="utf-8").read()
+
+def fetch_appointments() -> str:
+    conn = sqlite3.connect("barber_appointments.db")
+    cur = conn.cursor()
+    cur.execute("""SELECT id, customer_name, phone_number, appointment_date, appointment_time,
+                          service_type, barber_name, duration_minutes, price, status, COALESCE(notes,'')
+                   FROM appointments
+                   ORDER BY appointment_date, appointment_time""")
+    rows = cur.fetchall()
+    conn.close()
+    if not rows:
+        return "No appointments found."
+    lines = ["Current Appointments:\n"]
+    for r in rows:
+        lines += [
+            f"ID: {r[0]}",
+            f"Customer: {r[1]}",
+            f"Phone: {r[2]}",
+            f"Date: {r[3]}",
+            f"Time: {r[4]}",
+            f"Service: {r[5]}",
+            f"Barber: {r[6]}",
+            f"Duration: {r[7]} minutes",
+            f"Price: ${r[8]}",
+            f"Status: {r[9]}",
+            *( [f"Notes: {r[10]}"] if r[10] else [] ),
+            ""
+        ]
+    return "\n".join(lines)
+
+tools = [
+    Tool(name="services", func=load_services,
+         description="Use to answer questions about services, pricing, durations, or what we offer."),
+    Tool(name="business_info", func=load_business_info,
+         description="Use to answer questions about hours, location, phone, parking, policies."),
+    Tool(name="appointment", func=fetch_appointments,
+         description="Use to answer questions about booked appointments or schedule overview.")
+]
+
+SYSTEM = """You are a helpful barber assistant.
+Follow exactly: detect user intent (services | business_information | appointment_information) →
+CALL THE ONE matching tool to get context →
+compose the final answer using only that context.
+Never guess without tool context. If uncertain, say what info is missing.
+"""
+
+llm = ChatOpenAI(model="gpt-5-chat-latest", temperature=0.2)
+agent = initialize_agent(tools, llm, agent="chat-conversational-react-description",
+                         verbose=False, handle_parsing_errors=True, system_message=SYSTEM)
+
+
